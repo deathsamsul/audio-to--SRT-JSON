@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.venv/
+.ipynb_checkpoints/
+output/
+# never commit media or generated files
+*.mp3
+*.wav
+*.m4a
+*.mp4
+*.srt
+*.zip
