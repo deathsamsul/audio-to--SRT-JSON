@@ -6,6 +6,7 @@
 """
 from .api import generate, upload_audio
 from .config import Config
+from .evaluate import evaluate
 
-__all__ = ["upload_audio", "generate", "Config"]
-__version__ = "1.0.0"
+__all__ = ["upload_audio", "generate", "Config", "evaluate"]
+__version__ = "1.1.0"

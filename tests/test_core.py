@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime
 import shutil
 import subprocess
@@ -86,7 +87,13 @@ def test_decode(tmp_path):
 
 class FakeModel:
     def transcribe(self, audio, **kw):
-        assert kw["chunk_length"] == 30 and kw["word_timestamps"]
+        assert kw["chunk_length"] == 10 and kw["word_timestamps"]
+        assert kw["language"] is None
+        assert kw["condition_on_previous_text"] is False
+        assert kw["no_speech_threshold"] is None
+        assert kw["log_prob_threshold"] is None
+        assert kw["language_detection_segments"] == 4
+        assert kw["language_detection_threshold"] == 0.7
         segs = [
             types.SimpleNamespace(id=1, start=0.0, end=2.0, text=" নমস্কার বন্ধুরা ",
                                   words=[W(" নমস্কার", 0, 1), W(" বন্ধুরা", 1, 2)]),
@@ -120,7 +127,7 @@ def test_generate_end_to_end(pipeline, capsys):
     assert data["language_probability"] == 0.9877 and len(data["subtitles"]) == 2
     with zipfile.ZipFile(files["zip"]) as z:
         assert sorted(z.namelist()) == sorted(
-            [files["srt"].split("/")[-1], files["json"].split("/")[-1]])
+            [os.path.basename(files["srt"]), os.path.basename(files["json"])])
     assert "TIME REPORT" in capsys.readouterr().out
 
 
@@ -176,3 +183,113 @@ def test_kaggle_upload_button(tmp_path, monkeypatch, capsys):
                        "content": memoryview(b"abc"), "last_modified": datetime.now()},)
     saved = api._state["audio"]
     assert saved.endswith("ক্লিপ.mp3") and open(saved, "rb").read() == b"abc"
+
+
+def test_config_defaults_and_version():
+    assert srtgen.__version__ == "1.1.0"
+    cfg = Config()
+    assert cfg.language is None
+    assert cfg.chunk_length == 10
+    assert cfg.condition_on_previous_text is False
+    assert cfg.no_speech_threshold is None
+    assert cfg.log_prob_threshold is None
+    assert cfg.language_detection_segments == 4
+    assert cfg.language_detection_threshold == 0.7
+    assert cfg.model_size == "large-v3" and cfg.task == "transcribe" and cfg.beam_size == 5
+
+
+def test_clean_and_transcribe_cleaning():
+    assert tr.clean("  নমস্কা\ufffdর  ") == "নমস্কার"
+    assert tr.clean(" \ufffd ") == ""
+    assert tr.clean("  hi\ufffd there ") == "hi there"
+
+    class DirtyModel:
+        def transcribe(self, audio, **kw):
+            segs = [
+                types.SimpleNamespace(
+                    id=1, start=0.0, end=2.0, text=" হ্যালো\ufffd বন্ধু ",
+                    words=[W(" হ্যালো\ufffd", 0.0, 0.8), W(" \ufffd", 0.8, 1.0), W(" বন্ধু", 1.0, 2.0)],
+                ),
+                types.SimpleNamespace(id=2, start=2.0, end=4.0, text=" fallback\ufffd cue ", words=None),
+            ]
+            info = types.SimpleNamespace(language="bn", language_probability=0.95, duration=4.0)
+            return iter(segs), info
+
+    res = tr.transcribe(DirtyModel(), None, Config())
+    assert res.segments[0]["text"] == "হ্যালো বন্ধু"
+    assert [w["word"] for w in res.segments[0]["words"]] == ["হ্যালো", "বন্ধু"]
+    assert [c["text"] for c in res.cues] == ["হ্যালো বন্ধু", "fallback cue"]
+    assert any("Replacement character" in w for w in res.warnings)
+
+
+def test_check_segment():
+    ok = types.SimpleNamespace(start=0.0, end=4.0, text="ঠিক আছে")
+    assert tr.check_segment(ok, [W("ঠিক", 0, 1)], prev_end=None) == []
+    assert tr.check_segment(ok, [W("ঠিক", 0, 1)], prev_end=0.0) == []
+
+    # replacement character
+    bad_char = types.SimpleNamespace(start=0.0, end=2.0, text="কথা\ufffd")
+    assert len(tr.check_segment(bad_char, [W("কথা", 0, 2)], prev_end=0.0)) == 1
+
+    # duration >= 5s with fewer than duration/2 words
+    sparse = types.SimpleNamespace(start=1.0, end=7.0, text="এক দুই")
+    assert len(tr.check_segment(sparse, [W("এক", 1, 2), W("দুই", 2, 3)], prev_end=0.0)) == 1
+    assert tr.check_segment(sparse, [W("a", 1, 2), W("b", 2, 3), W("c", 3, 4)], prev_end=0.0) == []
+
+    # gap > 5s since previous segment
+    gapped = types.SimpleNamespace(start=12.0, end=14.0, text="পরে")
+    assert len(tr.check_segment(gapped, [W("পরে", 12, 14)], prev_end=6.0)) == 1
+    assert tr.check_segment(gapped, [W("পরে", 12, 14)], prev_end=7.0) == []
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg missing")
+def test_low_confidence_language_warning(pipeline, monkeypatch, capsys):
+    wav, out = pipeline
+
+    class LowProbModel:
+        def transcribe(self, audio, **kw):
+            segs = [types.SimpleNamespace(id=1, start=0.0, end=1.0, text="হ্যালো", words=[W(" হ্যালো", 0, 1)])]
+            info = types.SimpleNamespace(language="hi", language_probability=0.45, duration=1.0)
+            return iter(segs), info
+
+    monkeypatch.setattr(tr, "load_model", lambda cfg: LowProbModel())
+    res = tr.transcribe(LowProbModel(), None, Config())
+    assert any("pass language=... if wrong" in w for w in res.warnings)
+
+    api.generate(str(wav), download="none", out_dir=str(out))
+    captured = capsys.readouterr().out
+    assert "pass language=... if wrong" in captured
+
+
+def test_evaluate(tmp_path, capsys):
+    ref = tmp_path / "ref.srt"
+    gen = tmp_path / "gen.srt"
+
+    write_srt([
+        {"start": 1.0, "end": 5.0, "text": "নমস্কার, বন্ধুরা। কেমন আছেন?"},
+        {"start": 31.0, "end": 35.0, "text": "আজকের ভিডিওতে স্বাগতম জানাই"},
+    ], str(ref))
+
+    # Perfect match (even without punctuation)
+    write_srt([
+        {"start": 1.0, "end": 5.0, "text": "নমস্কার বন্ধুরা কেমন আছেন"},
+        {"start": 31.0, "end": 35.0, "text": "আজকের ভিডিওতে স্বাগতম জানাই"},
+    ], str(gen))
+    perfect = srtgen.evaluate(str(ref), str(gen))
+    assert set(perfect) == {"words_captured", "wer", "cer"}
+    assert perfect["wer"] == 0.0
+    assert perfect["cer"] == 0.0
+    assert perfect["words_captured"] == 1.0
+    capsys.readouterr()
+
+    # Second 30s window drops 3 of 4 words (25% < 70% flagged)
+    write_srt([
+        {"start": 1.0, "end": 5.0, "text": "নমস্কার বন্ধুরা কেমন আছেন"},
+        {"start": 31.0, "end": 32.0, "text": "আজকের"},
+    ], str(gen))
+    partial = srtgen.evaluate(str(ref), str(gen), window=30)
+    out = capsys.readouterr().out
+    assert partial["words_captured"] == pytest.approx(5 / 8)
+    assert partial["wer"] == pytest.approx(3 / 8)
+    assert partial["cer"] > 0.0
+    assert "WER" in out and "CER" in out and "<70%" in out

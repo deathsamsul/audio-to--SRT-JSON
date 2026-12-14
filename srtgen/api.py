@@ -74,6 +74,11 @@ def generate(audio_path: str | None = None, download: str = "menu", **options) -
     transcript = tr.transcribe(model, samples, cfg)
     t_transcribe = time.perf_counter() - t0
 
+    if transcript.warnings:
+        print(f"\nWarnings ({len(transcript.warnings)}):")
+        for w in transcript.warnings:
+            print(f"  - {w}")
+
     t0 = time.perf_counter()
     stem = os.path.splitext(os.path.basename(path))[0]
     files = {"srt": os.path.join(out_dir, f"{stem}.srt"),
